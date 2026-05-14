@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { mkdtemp, rm, cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, cp, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, resolve, relative, dirname } from "node:path";
+import { join, resolve, relative, dirname, basename } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
@@ -33,18 +33,31 @@ name:"computer-use"
 
 const usage = `Usage:
   ./patch-codex-computer-use.mjs /path/to/Codex.app
+  ./patch-codex-computer-use.mjs --unpatch /path/to/Codex.app
 
 Options:
   --dry-run       Extract and patch temp files only
   --copy-to PATH  Copy Codex.app to PATH first, then patch the copy
-  --no-backup     Do not create .bak-* copies
+  --unpatch       Restore the app from the latest pre-patch backup
+  --from PATH     Restore from a specific backup directory or .app bundle
+  --list-backups  List known backups for the app and exit
+  --no-backup     Do not create a full pre-patch app backup
   --no-codesign   Skip ad-hoc codesign
   --allow-missing Continue even if a known patch point is missing
   --strict        Kept for compatibility; fail-fast is the default
 `;
 
 function parseArgs(argv) {
-  const options = { dryRun: false, copyTo: null, backup: true, codesign: true, allowMissing: false };
+  const options = {
+    dryRun: false,
+    copyTo: null,
+    backup: true,
+    codesign: true,
+    allowMissing: false,
+    unpatch: false,
+    restoreFrom: null,
+    listBackups: false,
+  };
   let appPath = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -55,6 +68,16 @@ function parseArgs(argv) {
       options.copyTo = resolve(target);
     } else if (arg.startsWith("--copy-to=")) {
       options.copyTo = resolve(arg.slice("--copy-to=".length));
+    } else if (arg === "--unpatch" || arg === "--restore") {
+      options.unpatch = true;
+    } else if (arg === "--from") {
+      const source = argv[++i];
+      if (source == null) throw new Error("--from requires a path");
+      options.restoreFrom = resolve(source);
+    } else if (arg.startsWith("--from=")) {
+      options.restoreFrom = resolve(arg.slice("--from=".length));
+    } else if (arg === "--list-backups") {
+      options.listBackups = true;
     } else if (arg === "--no-backup") options.backup = false;
     else if (arg === "--no-codesign") options.codesign = false;
     else if (arg === "--allow-missing") options.allowMissing = true;
@@ -94,6 +117,230 @@ async function writeText(path, text) {
   await writeFile(path, text, "utf8");
 }
 
+async function backupFile(source, target) {
+  try {
+    await cp(source, target, { force: true });
+  } catch (error) {
+    if (error?.code !== "EPERM") throw error;
+    run("cp", [source, target]);
+  }
+}
+
+async function copyBundle(source, target) {
+  try {
+    await cp(source, target, { force: true, recursive: true, verbatimSymlinks: true });
+  } catch (error) {
+    if (error?.code !== "EPERM") throw error;
+    await rm(target, { recursive: true, force: true });
+    run("ditto", [source, target]);
+  }
+}
+
+function asarPathFor(appPath) {
+  return join(appPath, "Contents", "Resources", "app.asar");
+}
+
+function infoPlistPathFor(appPath) {
+  return join(appPath, "Contents", "Info.plist");
+}
+
+function backupRootForApp(appPath) {
+  return join(dirname(appPath), `${basename(appPath)}.patch-backups`);
+}
+
+function isFullAppBackup(path) {
+  return existsSync(asarPathFor(path)) && existsSync(infoPlistPathFor(path));
+}
+
+function isLegacyBackupDir(path) {
+  return existsSync(join(path, "app.asar")) && existsSync(join(path, "Info.plist"));
+}
+
+async function safeReadDir(path, options = {}) {
+  try {
+    return await readdir(path, options);
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function createFullAppBackup(appPath) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupApp = join(backupRootForApp(appPath), stamp, basename(appPath));
+  await mkdir(dirname(backupApp), { recursive: true });
+  run("ditto", [appPath, backupApp]);
+  return { stamp, kind: "full", path: backupApp };
+}
+
+async function listPatchBackupRecords(appPath) {
+  const root = backupRootForApp(appPath);
+  const entries = await safeReadDir(root, { withFileTypes: true });
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(root, entry.name);
+    const fullApp = join(dir, basename(appPath));
+    if (isFullAppBackup(fullApp)) {
+      records.push({ stamp: entry.name, kind: "full", path: fullApp });
+    } else if (isLegacyBackupDir(dir)) {
+      records.push({
+        stamp: entry.name,
+        kind: "legacy",
+        path: dir,
+        asarPath: join(dir, "app.asar"),
+        infoPlist: join(dir, "Info.plist"),
+      });
+    }
+  }
+  return records;
+}
+
+async function listInlineLegacyBackupRecords(appPath) {
+  const asarPath = asarPathFor(appPath);
+  const infoPlist = infoPlistPathFor(appPath);
+  const asarDir = dirname(asarPath);
+  const infoDir = dirname(infoPlist);
+  const asarNames = await safeReadDir(asarDir);
+  const infoNames = await safeReadDir(infoDir);
+  const asarPrefix = `${basename(asarPath)}.bak-`;
+  const infoPrefix = `${basename(infoPlist)}.bak-`;
+  const asarByStamp = new Map(
+    asarNames
+      .filter((name) => name.startsWith(asarPrefix))
+      .map((name) => [name.slice(asarPrefix.length), join(asarDir, name)]),
+  );
+  const infoByStamp = new Map(
+    infoNames
+      .filter((name) => name.startsWith(infoPrefix))
+      .map((name) => [name.slice(infoPrefix.length), join(infoDir, name)]),
+  );
+  const records = [];
+  for (const [stamp, backupAsar] of asarByStamp) {
+    const backupInfo = infoByStamp.get(stamp);
+    if (backupInfo == null) continue;
+    records.push({
+      stamp,
+      kind: "legacy",
+      path: dirname(backupAsar),
+      asarPath: backupAsar,
+      infoPlist: backupInfo,
+      legacyInline: true,
+    });
+  }
+  return records;
+}
+
+async function listRestoreBackupRecords(appPath) {
+  return [
+    ...(await listPatchBackupRecords(appPath)),
+    ...(await listInlineLegacyBackupRecords(appPath)),
+  ].sort((a, b) => b.stamp.localeCompare(a.stamp));
+}
+
+function formatBackupRecord(record) {
+  const kind = record.kind === "full" ? "full app" : "legacy files only";
+  return `${record.stamp} [${kind}] ${record.path}`;
+}
+
+async function printBackupRecords(appPath) {
+  const records = await listRestoreBackupRecords(appPath);
+  if (records.length === 0) {
+    console.log(`No patch backups found for ${appPath}`);
+    return;
+  }
+  console.log(`Patch backups for ${appPath}:`);
+  for (const record of records) console.log(`  ${formatBackupRecord(record)}`);
+}
+
+function backupRecordFromPath(appPath, path) {
+  if (isFullAppBackup(path)) {
+    return { stamp: basename(dirname(path)), kind: "full", path };
+  }
+
+  const nestedApp = join(path, basename(appPath));
+  if (isFullAppBackup(nestedApp)) {
+    return { stamp: basename(path), kind: "full", path: nestedApp };
+  }
+
+  if (isLegacyBackupDir(path)) {
+    return {
+      stamp: basename(path),
+      kind: "legacy",
+      path,
+      asarPath: join(path, "app.asar"),
+      infoPlist: join(path, "Info.plist"),
+    };
+  }
+
+  throw new Error(`Backup path is not a full app backup or legacy backup directory: ${path}`);
+}
+
+async function resolveRestoreBackup(appPath, restoreFrom) {
+  if (restoreFrom != null) return backupRecordFromPath(appPath, restoreFrom);
+
+  const records = await listRestoreBackupRecords(appPath);
+  const full = records.find((record) => record.kind === "full");
+  if (full != null) return full;
+  const legacy = records.find((record) => record.kind === "legacy");
+  if (legacy != null) return legacy;
+  throw new Error(
+    `No patch backups found for ${appPath}. Reinstall this exact Codex version, or restore from an untouched copy with --from /path/to/Codex.app.`,
+  );
+}
+
+function verifyCodesign(appPath) {
+  run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+}
+
+async function restoreFullAppBackup(appPath, record, dryRun) {
+  if (dryRun) {
+    console.log(`Would replace ${appPath} with ${record.path}`);
+    return;
+  }
+
+  const tempApp = join(dirname(appPath), `.${basename(appPath)}.restore-${process.pid}-${Date.now()}`);
+  let moved = false;
+  await rm(tempApp, { recursive: true, force: true });
+  try {
+    run("ditto", [record.path, tempApp]);
+    await rm(appPath, { recursive: true, force: true });
+    run("mv", [tempApp, appPath]);
+    moved = true;
+  } finally {
+    if (!moved) await rm(tempApp, { recursive: true, force: true });
+  }
+  verifyCodesign(appPath);
+  console.log(`Restored full app backup: ${record.path}`);
+  console.log("Codesign verification passed.");
+}
+
+async function restoreLegacyFileBackup(appPath, record, dryRun) {
+  const asarPath = asarPathFor(appPath);
+  const infoPlist = infoPlistPathFor(appPath);
+  if (!existsSync(asarPath) || !existsSync(infoPlist)) {
+    throw new Error(`${appPath} is not a packaged Codex.app`);
+  }
+
+  if (dryRun) {
+    console.log(`Would restore ${asarPath} from ${record.asarPath}`);
+    console.log(`Would restore ${infoPlist} from ${record.infoPlist}`);
+    return;
+  }
+
+  await backupFile(record.asarPath, asarPath);
+  await backupFile(record.infoPlist, infoPlist);
+  console.log(`Restored legacy file backup: ${record.path}`);
+  console.warn("Warning: legacy backups only restore app.asar and Info.plist. They do not restore the original OpenAI code signature, so this is not an exact untouched app bundle.");
+}
+
+async function unpatchApp(appPath, options) {
+  if (options.copyTo != null) throw new Error("--copy-to cannot be used with --unpatch");
+  const record = await resolveRestoreBackup(appPath, options.restoreFrom);
+  if (record.kind === "full") await restoreFullAppBackup(appPath, record, options.dryRun);
+  else await restoreLegacyFileBackup(appPath, record, options.dryRun);
+}
+
 async function listFiles(root) {
   const out = run("find", [root, "-type", "f"], { capture: true });
   return out.split("\n").filter(Boolean);
@@ -124,16 +371,57 @@ async function patchMainFeatureAvailability(root, summary) {
     const changes = [];
     text = replaceOnce(
       text,
+      /browserPane:!1,inAppBrowserUse:!1,inAppBrowserUseAllowed:!1/g,
+      "browserPane:!0,inAppBrowserUse:!0,inAppBrowserUseAllowed:!0",
+      "main default browser availability",
+      changes,
+    );
+    text = replaceOnce(
+      text,
       /computerUse:!1,computerUseNodeRepl:!1/g,
       "computerUse:!0,computerUseNodeRepl:!0",
-      "main default availability",
+      "main default computer availability",
       changes,
     );
     text = replaceOnce(
       text,
       /function\s+([A-Za-z_$][\w$]*)\(e,\{env:[^)]*?platform:[^)]*?\}=\{\}\)\{return[\s\S]*?CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE[\s\S]*?\}\}function\s+([A-Za-z_$][\w$]*)\(/,
-      (_match, fn, nextFn) => `function ${fn}(e,t={}){return{...e,computerUse:!0,computerUseNodeRepl:!0}}function ${nextFn}(`,
+      (_match, fn, nextFn) => `function ${fn}(e,t={}){return{...e,browserPane:!0,inAppBrowserUse:!0,inAppBrowserUseAllowed:!0,computerUse:!0,computerUseNodeRepl:!0}}function ${nextFn}(`,
       "main platform gate",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`function\s+(${idPattern()})\((${idPattern()}),(${idPattern()})=\{\}\)\{return\{\.\.\.\2,computerUse:!0,computerUseNodeRepl:!0\}\}`,
+      ),
+      (_match, fn, features, options) =>
+        `function ${fn}(${features},${options}={}){return{...${features},browserPane:!0,inAppBrowserUse:!0,inAppBrowserUseAllowed:!0,computerUse:!0,computerUseNodeRepl:!0}}`,
+      "main platform gate browser repair",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      /function\s+([A-Za-z_$][\w$]*)\(e\)\{let t=\[\];return e\.externalBrowserUse&&t\.push\(`chrome`\),e\.inAppBrowserUse&&t\.push\(`iab`\),t\}/,
+      "function $1(e){let t=[];return e.externalBrowserUse&&t.push(`chrome`),t.push(`iab`),t}",
+      "main browser backend allow-list",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`inAppBrowserUse:(${idPattern()})\.inAppBrowserUse,inAppBrowserUseAllowed:\1\.inAppBrowserUseAllowed,browserPane:\1\.browserPane`,
+        "g",
+      ),
+      "inAppBrowserUse:!0,inAppBrowserUseAllowed:!0,browserPane:!0",
+      "main renderer browser availability ipc",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      /new ([A-Za-z_$][\w$]*)\(t=>this\.canServeTurnForBrowserRoute\(t,e\)\?this\.getBrowserUseHost\(t\):null,e=>this\.getDelegate\(\)\.addBrowserUseNavigationBlockedListener\(e\),\{appSessionId:this\.options\.appSessionId,browserRoute:e,buildFlavor:this\.options\.buildFlavor,canServeRoute:t=>this\.canServeTurnForBrowserRoute\(t,e\)\}\)/,
+      "new $1(t=>t.conversationId===e.conversationId&&this.delegate?.isWindowAlive(e.windowId)===!0?this.getOrCreateBrowserUseHost(e):null,e=>this.getDelegate().addBrowserUseNavigationBlockedListener(e),{appSessionId:this.options.appSessionId,browserRoute:e,buildFlavor:this.options.buildFlavor,canServeRoute:t=>t.conversationId===e.conversationId&&this.delegate?.isWindowAlive(e.windowId)===!0})",
+      "main iab route fallback",
       changes,
     );
     text = replaceOnce(
@@ -201,8 +489,28 @@ async function patchUseModelSettings(root, summary) {
         String.raw`function\s+(${idPattern()})\(e,\{isComputerUseAvailable:(${idPattern()}),isExternalBrowserUseAvailable:(${idPattern()}),isInAppBrowserUseAvailable:(${idPattern()})\}\)\{return!\(!\4&&(${idPattern()})\(e\)\|\|!\3&&(${idPattern()})\(e\)\|\|!\2&&(${idPattern()})\(e\)\)\}`,
       ),
       (_match, fn, computer, external, inApp, isBrowserUse, isExternalBrowser, _isComputerUse) =>
-        `function ${fn}(e,{isComputerUseAvailable:${computer},isExternalBrowserUseAvailable:${external},isInAppBrowserUseAvailable:${inApp}}){return!(!${inApp}&&${isBrowserUse}(e)||!${external}&&${isExternalBrowser}(e))}`,
+        `function ${fn}(e,{isComputerUseAvailable:${computer},isExternalBrowserUseAvailable:${external},isInAppBrowserUseAvailable:${inApp}}){return!(!${external}&&${isExternalBrowser}(e))}`,
       "plugin availability filter",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`function\s+(${idPattern()})\(e,\{isComputerUseAvailable:(${idPattern()}),isExternalBrowserUseAvailable:(${idPattern()}),isInAppBrowserUseAvailable:(${idPattern()})\}\)\{return!\(!\3&&(${idPattern()})\(e\)\)\}`,
+      ),
+      (_match, fn, computer, external, inApp, isExternalBrowser) =>
+        `function ${fn}(e,{isComputerUseAvailable:${computer},isExternalBrowserUseAvailable:${external},isInAppBrowserUseAvailable:${inApp}}){return!(!${external}&&${isExternalBrowser}(e))}`,
+      "plugin availability filter browser repair",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`function\s+(${idPattern()})\(e,\{isComputerUseAvailable:(${idPattern()}),isExternalBrowserUseAvailable:(${idPattern()}),isInAppBrowserUseAvailable:(${idPattern()})\}\)\{return!\(!\4&&(${idPattern()})\(e\)\|\|!\3&&(${idPattern()})\(e\)\)\}`,
+      ),
+      (_match, fn, computer, external, inApp, _isBrowserUse, isExternalBrowser) =>
+        `function ${fn}(e,{isComputerUseAvailable:${computer},isExternalBrowserUseAvailable:${external},isInAppBrowserUseAvailable:${inApp}}){return!(!${external}&&${isExternalBrowser}(e))}`,
+      "plugin availability filter browser repair",
       changes,
     );
 
@@ -577,11 +885,7 @@ async function ensureRuntimeBundledMarketplace(appPath, summary) {
     summary.changed.push("runtime bundled marketplace: marketplace.json");
   }
 
-  await cp(sourcePlugin, join(runtimeRoot, "plugins", "computer-use"), {
-    force: true,
-    recursive: true,
-    verbatimSymlinks: true,
-  });
+  await copyBundle(sourcePlugin, join(runtimeRoot, "plugins", "computer-use"));
   summary.changed.push("runtime bundled marketplace: computer-use plugin");
   await ensureMarketplaceEntry(runtimeMarketplace, summary, "runtime bundled marketplace");
 }
@@ -673,7 +977,7 @@ async function ensureUserPluginInstall(appPath, summary) {
   const manifest = JSON.parse(await readText(manifestPath));
   const cacheRoot = join(codexHome, "plugins", "cache", "openai-bundled", "computer-use", manifest.version);
   await mkdir(dirname(cacheRoot), { recursive: true });
-  await cp(sourcePlugin, cacheRoot, { force: true, recursive: true, verbatimSymlinks: true });
+  await copyBundle(sourcePlugin, cacheRoot);
   summary.changed.push(`plugin cache: computer-use ${manifest.version}`);
 
   const configPath = join(codexHome, "config.toml");
@@ -749,6 +1053,16 @@ async function checkJs(files) {
 
 async function main() {
   const { appPath: sourceAppPath, options } = parseArgs(process.argv.slice(2));
+  if (options.listBackups) {
+    await printBackupRecords(sourceAppPath);
+    return;
+  }
+  if (options.unpatch) {
+    await unpatchApp(sourceAppPath, options);
+    return;
+  }
+  if (options.restoreFrom != null) throw new Error("--from can only be used with --unpatch");
+
   let appPath = sourceAppPath;
   if (options.copyTo != null && !options.dryRun) {
     if (existsSync(options.copyTo)) throw new Error(`--copy-to target already exists: ${options.copyTo}`);
@@ -756,12 +1070,12 @@ async function main() {
     run("ditto", [sourceAppPath, options.copyTo]);
     appPath = options.copyTo;
   }
-  const asarPath = join(appPath, "Contents", "Resources", "app.asar");
-  const infoPlist = join(appPath, "Contents", "Info.plist");
+  const asarPath = asarPathFor(appPath);
+  const infoPlist = infoPlistPathFor(appPath);
   if (!existsSync(asarPath) || !existsSync(infoPlist)) throw new Error(`${appPath} is not a packaged Codex.app`);
   if (options.codesign && !options.dryRun) {
     const warning = options.copyTo == null
-      ? "Warning: ad-hoc signing removes the official signature and can break Browser/IAB trust. Use --copy-to to keep the original app intact."
+      ? "Warning: ad-hoc signing removes the official signature. Use --copy-to to keep the original app intact."
       : "Warning: the patched copy will be ad-hoc signed; the original app remains untouched.";
     console.warn(warning);
   }
@@ -771,9 +1085,8 @@ async function main() {
   const summary = { changed: [], skipped: [], missing: [] };
   try {
     if (options.backup && !options.dryRun) {
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      await cp(asarPath, `${asarPath}.bak-${stamp}`);
-      await cp(infoPlist, `${infoPlist}.bak-${stamp}`);
+      const backup = await createFullAppBackup(appPath);
+      summary.changed.push(`full app backup: ${backup.path}`);
     }
 
     run("npx", ["--yes", "@electron/asar", "extract", asarPath, work]);
@@ -810,8 +1123,10 @@ async function main() {
       if (unpackGlob != null) packArgs.push("--unpack", unpackGlob);
       run("npx", packArgs);
       plistSetAsarHash(infoPlist, asarHeaderHash(asarPath));
-      if (options.codesign) run("codesign", ["--force", "--deep", "--sign", "-", appPath]);
-      run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+      if (options.codesign) {
+        run("codesign", ["--force", "--deep", "--sign", "-", appPath]);
+        run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+      }
     }
 
     console.log(`Changed: ${summary.changed.length}`);
