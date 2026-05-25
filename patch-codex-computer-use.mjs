@@ -356,6 +356,10 @@ function syntheticPluginFunction(name) {
   return `function ${name}(){return ${FALLBACK_PLUGIN}}`;
 }
 
+function hasSyntheticPluginFunction(text, name) {
+  return new RegExp(String.raw`function\s+${name}\(`).test(text);
+}
+
 function idPattern() {
   return String.raw`[A-Za-z_$][\w$]*`;
 }
@@ -627,11 +631,20 @@ async function patchComputerUseSettings(root, summary) {
         "settings fallback",
         changes,
       );
-      if (changes.includes("settings fallback") && !text.includes("codexComputerUseSettingsFallback")) {
+      text = replaceOnce(
+        text,
+        new RegExp(
+          String.raw`(availablePlugins[\s\S]{0,260}?let\s+)(${idPattern()})=(${idPattern()}),(${idPattern()});`,
+        ),
+        "$1$2=$3??codexComputerUseSettingsFallback(),$4;",
+        "settings fallback",
+        changes,
+      );
+      if (changes.includes("settings fallback") && !hasSyntheticPluginFunction(text, "codexComputerUseSettingsFallback")) {
         text = text.replace(/export\{/, `${syntheticPluginFunction("codexComputerUseSettingsFallback")}export{`);
       }
     }
-    if (text.includes("codexComputerUseSettingsFallback")) hasFallback = true;
+    if (hasSyntheticPluginFunction(text, "codexComputerUseSettingsFallback")) hasFallback = true;
     text = replaceOnce(
       text,
       new RegExp(
@@ -824,6 +837,65 @@ async function patchComputerUseToolRowFallback(root, summary) {
   }
 }
 
+async function anyFileMatches(files, matcher) {
+  for (const file of files) {
+    if (matcher.test(await readText(file))) return true;
+  }
+  return false;
+}
+
+async function verifyExtractedPatch(root, summary) {
+  const mainFiles = (await listFiles(join(root, ".vite", "build"))).filter((file) => file.endsWith(".js"));
+  const assetFiles = (await listFiles(join(root, "webview", "assets"))).filter((file) => file.endsWith(".js"));
+  const settingsPageFiles = assetFiles.filter((file) =>
+    relative(root, file).startsWith("webview/assets/settings-page-"),
+  );
+  const computerUseSettingsFiles = assetFiles.filter((file) =>
+    relative(root, file).startsWith("webview/assets/computer-use-settings-"),
+  );
+  const checks = [
+    {
+      label: "verified settings computer-use nav visibility",
+      files: settingsPageFiles.length > 0 ? settingsPageFiles : assetFiles,
+      matcher: /case`computer-use`:return!0;/,
+    },
+    {
+      label: "verified computer-use settings fallback",
+      files: computerUseSettingsFiles.length > 0 ? computerUseSettingsFiles : assetFiles,
+      matcher: /function\s+codexComputerUseSettingsFallback\(/,
+    },
+    {
+      label: "verified computer-use settings availability",
+      files: computerUseSettingsFiles.length > 0 ? computerUseSettingsFiles : assetFiles,
+      matcher: /available:!0\};if\([A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\)!=null\)/,
+    },
+    {
+      label: "verified main computer-use availability",
+      files: mainFiles,
+      matcher: /computerUse:!0,computerUseNodeRepl:!0/,
+    },
+    {
+      label: "verified main in-app browser availability",
+      files: mainFiles,
+      matcher: /browserPane:!0,inAppBrowserUse:!0,inAppBrowserUseAllowed:!0/,
+    },
+    {
+      label: "verified main in-app browser backend allow-list",
+      files: mainFiles,
+      matcher: /t\.push\(`iab`\)/,
+    },
+    {
+      label: "verified main in-app browser route fallback",
+      files: mainFiles,
+      matcher: /new [A-Za-z_$][\w$]*\(t=>t\.conversationId===e\.conversationId&&this\.delegate\?\.isWindowAlive\(e\.windowId\)===!0\?this\.getOrCreateBrowserUseHost\(e\):null/,
+    },
+  ];
+
+  for (const check of checks) {
+    if (!(await anyFileMatches(check.files, check.matcher))) summary.missing.push(check.label);
+  }
+}
+
 async function ensureMarketplaceEntry(marketplacePath, summary, label) {
   if (!existsSync(marketplacePath)) {
     summary.missing.push(label);
@@ -1000,6 +1072,41 @@ async function ensureUserPluginInstall(appPath, summary) {
   }
 }
 
+async function verifyUserPluginInstall(appPath, summary) {
+  const sourcePlugin = bundledComputerUsePlugin(appPath);
+  const manifestPath = join(sourcePlugin, ".codex-plugin", "plugin.json");
+  if (!existsSync(manifestPath)) return;
+
+  const manifest = JSON.parse(await readText(manifestPath));
+  const codexHome = codexHomePath();
+  const cacheRoot = join(codexHome, "plugins", "cache", "openai-bundled", "computer-use", manifest.version);
+  const stableClient = computerUseClientPath(stableComputerUseAppPath());
+  const configPath = join(codexHome, "config.toml");
+
+  if (!existsSync(join(cacheRoot, ".codex-plugin", "plugin.json"))) {
+    summary.missing.push("verified plugin cache manifest");
+  }
+  if (!existsSync(join(cacheRoot, ".mcp.json"))) {
+    summary.missing.push("verified plugin cache MCP config");
+  }
+  if (!existsSync(stableClient)) {
+    summary.missing.push("verified stable computer-use MCP client");
+  }
+  if (existsSync(configPath)) {
+    const config = await readText(configPath);
+    const notifyLine = `notify = ${JSON.stringify([stableClient, "turn-ended"])}`;
+    if (!new RegExp(String.raw`^\[plugins\."computer-use@openai-bundled"\][\s\S]*?^enabled = true`, "m").test(config)) {
+      summary.missing.push("verified config computer-use plugin enabled");
+    }
+    if (!/(^|\n)computer_use\s*=\s*true(\n|$)/.test(config)) {
+      summary.missing.push("verified config computer_use feature enabled");
+    }
+    if (!config.includes(notifyLine)) {
+      summary.missing.push("verified config computer-use turn-ended hook");
+    }
+  }
+}
+
 function collectUnpackGlob(appPath) {
   const unpacked = join(appPath, "Contents", "Resources", "app.asar.unpacked");
   if (!existsSync(unpacked)) return null;
@@ -1100,11 +1207,13 @@ async function main() {
     await patchPluginSelectorFallback(work, summary);
     await patchMissingTurnStateItemTolerance(work, summary);
     await patchComputerUseToolRowFallback(work, summary);
+    await verifyExtractedPatch(work, summary);
     if (!options.dryRun) {
       await ensureBundledMarketplace(appPath, summary);
       await ensureRuntimeBundledMarketplace(appPath, summary);
       await ensureStableComputerUseInstall(appPath, summary);
       await ensureUserPluginInstall(appPath, summary);
+      await verifyUserPluginInstall(appPath, summary);
     }
 
     const changedJs = summary.changed
