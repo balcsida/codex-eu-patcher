@@ -364,6 +364,10 @@ function idPattern() {
   return String.raw`[A-Za-z_$][\w$]*`;
 }
 
+function memberExpressionPattern() {
+  return String.raw`${idPattern()}(?:\.${idPattern()})*`;
+}
+
 async function patchMainFeatureAvailability(root, summary) {
   const files = (await listFiles(join(root, ".vite", "build"))).filter((file) => file.endsWith(".js"));
   let touched = 0;
@@ -385,6 +389,20 @@ async function patchMainFeatureAvailability(root, summary) {
       /computerUse:!1,computerUseNodeRepl:!1/g,
       "computerUse:!0,computerUseNodeRepl:!0",
       "main default computer availability",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      /externalBrowserUse:!1,externalBrowserUseAllowed:!1/g,
+      "externalBrowserUse:!0,externalBrowserUseAllowed:!0",
+      "main default external browser availability",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      /control:!1,deviceAttestation:!1/g,
+      "control:!0,deviceAttestation:!1",
+      "main default control availability",
       changes,
     );
     text = replaceOnce(
@@ -414,6 +432,16 @@ async function patchMainFeatureAvailability(root, summary) {
     text = replaceOnce(
       text,
       new RegExp(
+        String.raw`inAppBrowserUse:(${idPattern()})\.inAppBrowserUse,inAppBrowserUseAllowed:\1\.inAppBrowserUseAllowed,browserPane:\1\.browserPane,externalBrowserUse:\1\.externalBrowserUse,externalBrowserUseAllowed:\1\.externalBrowserUseAllowed,computerUse:\1\.computerUse,computerUseNodeRepl:\1\.computerUseNodeRepl,control:\1\.control`,
+        "g",
+      ),
+      "inAppBrowserUse:!0,inAppBrowserUseAllowed:!0,browserPane:!0,externalBrowserUse:!0,externalBrowserUseAllowed:!0,computerUse:!0,computerUseNodeRepl:!0,control:!0",
+      "main renderer browser availability ipc",
+      changes,
+    );
+    text = replaceOnce(
+      text,
+      new RegExp(
         String.raw`inAppBrowserUse:(${idPattern()})\.inAppBrowserUse,inAppBrowserUseAllowed:\1\.inAppBrowserUseAllowed,browserPane:\1\.browserPane`,
         "g",
       ),
@@ -431,7 +459,7 @@ async function patchMainFeatureAvailability(root, summary) {
     text = replaceOnce(
       text,
       new RegExp(
-        String.raw`\{name:(${idPattern()}),isAvailable:\(\{features:(${idPattern()}),platform:(${idPattern()})\}\)=>\3===` + "`darwin`" + String.raw`&&\2\.computerUse,migrate:(${idPattern()})\}`,
+        String.raw`\{name:(${memberExpressionPattern()}),isAvailable:\(\{features:(${idPattern()}),platform:(${idPattern()})\}\)=>\3===` + "`darwin`" + String.raw`&&\2\.computerUse,migrate:(${idPattern()})\}`,
       ),
       "{forceReload:!0,installWhenMissing:!0,name:$1,isAvailable:({features:$2,platform:$3})=>$3===`darwin`&&$2.computerUse,migrate:$4}",
       "main auto-install descriptor",
@@ -527,6 +555,65 @@ async function patchUseModelSettings(root, summary) {
   if (!patched) {
     if (candidates > 0) summary.skipped.push("webview model settings already patched");
     else summary.missing.push("webview model settings");
+  }
+}
+
+async function patchPluginAvailabilityHooks(root, summary) {
+  const assets = (await listFiles(join(root, "webview", "assets"))).filter((file) => file.endsWith(".js"));
+  let patched = false;
+  let candidates = 0;
+  for (const file of assets) {
+    let text = await readText(file);
+    // `browser_use_external` survives patching (the external hook keeps it), so this
+    // detection stays correct on re-runs of an already-patched app.
+    if (!text.includes("browser_use_external")) continue;
+    candidates += 1;
+    const changes = [];
+
+    // Computer Use availability decision: always resolve to "available".
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`function\s+(${idPattern()})\((\{enabled:[^}]*?isComputerUseFeatureEnabled:[^}]*?windowType:${idPattern()}\})\)\{return[\s\S]*?` + "`disabled`" + String.raw`\}`,
+      ),
+      (_match, fn, params) => `function ${fn}(${params}){return\`available\`}`,
+      "computer-use availability hook",
+      changes,
+    );
+
+    // In-app browser availability decision: always resolve to "available".
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`function\s+(${idPattern()})\((\{isBrowserAgentGateEnabled:[^}]*?windowType:${idPattern()}\})\)\{return[\s\S]*?` + "`browser-pane-disabled`" + String.raw`\}`,
+      ),
+      (_match, fn, params) => `function ${fn}(${params}){return\`available\`}`,
+      "in-app browser availability hook",
+      changes,
+    );
+
+    // External browser (Google Chrome) availability hook: force allowed/available.
+    // This removes the "Disabled by your organization or unavailable in your region"
+    // row under Computer Use > Control by making `allowed` true and `isLoading` false.
+    text = replaceOnce(
+      text,
+      new RegExp(
+        String.raw`(featureName:` + "`browser_use_external`" + String.raw`[\s\S]*?,)(${idPattern()})=(${idPattern()})===` + "`chrome-extension`" + String.raw`\|\|[^,]+,(${idPattern()})=\3===` + "`chrome-extension`" + String.raw`\?[^,]+:[^,]+,`,
+      ),
+      (_match, prefix, available, _windowType, loading) => `${prefix}${available}=!0,${loading}=!1,`,
+      "external browser availability hook",
+      changes,
+    );
+
+    if (changes.length > 0) {
+      await writeText(file, text);
+      summary.changed.push(`${relative(root, file)}: ${[...new Set(changes)].join(", ")}`);
+      patched = true;
+    }
+  }
+  if (!patched) {
+    if (candidates > 0) summary.skipped.push("plugin availability hooks already patched");
+    else summary.missing.push("plugin availability hooks");
   }
 }
 
@@ -648,10 +735,10 @@ async function patchComputerUseSettings(root, summary) {
     text = replaceOnce(
       text,
       new RegExp(
-        String.raw`let\s+(${idPattern()})=(${idPattern()})\((${idPattern()})\);if\((${idPattern()})\((${idPattern()})\)!=null\)`,
+        String.raw`let\s+(${idPattern()})=(${idPattern()})\((${idPattern()})\)(,[^;]*?)?;if\((${idPattern()})\((${idPattern()})\)!=null\)`,
       ),
-      (_match, availability, hook, args, routeMatch, route) =>
-        `let ${availability}={...${hook}(${args}),available:!0};if(${routeMatch}(${route})!=null)`,
+      (_match, availability, hook, args, rest, routeMatch, route) =>
+        `let ${availability}={...${hook}(${args}),available:!0}${rest ?? ""};if(${routeMatch}(${route})!=null)`,
       "settings availability gate",
       changes,
     );
@@ -853,7 +940,25 @@ async function verifyExtractedPatch(root, summary) {
   const computerUseSettingsFiles = assetFiles.filter((file) =>
     relative(root, file).startsWith("webview/assets/computer-use-settings-"),
   );
+  const availabilityHookFiles = assetFiles.filter((file) =>
+    relative(root, file).startsWith("webview/assets/use-is-plugins-enabled-"),
+  );
   const checks = [
+    {
+      label: "verified external browser availability hook",
+      files: availabilityHookFiles.length > 0 ? availabilityHookFiles : assetFiles,
+      matcher: /featureName:`browser_use_external`[\s\S]*?,[A-Za-z_$][\w$]*=!0,[A-Za-z_$][\w$]*=!1,/,
+    },
+    {
+      label: "verified computer-use availability hook",
+      files: availabilityHookFiles.length > 0 ? availabilityHookFiles : assetFiles,
+      matcher: /\{enabled:[^}]*?isComputerUseFeatureEnabled:[^}]*?windowType:[A-Za-z_$][\w$]*\}\)\{return`available`\}/,
+    },
+    {
+      label: "verified in-app browser availability hook",
+      files: availabilityHookFiles.length > 0 ? availabilityHookFiles : assetFiles,
+      matcher: /\{isBrowserAgentGateEnabled:[^}]*?windowType:[A-Za-z_$][\w$]*\}\)\{return`available`\}/,
+    },
     {
       label: "verified settings computer-use nav visibility",
       files: settingsPageFiles.length > 0 ? settingsPageFiles : assetFiles,
@@ -867,7 +972,7 @@ async function verifyExtractedPatch(root, summary) {
     {
       label: "verified computer-use settings availability",
       files: computerUseSettingsFiles.length > 0 ? computerUseSettingsFiles : assetFiles,
-      matcher: /available:!0\};if\([A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\)!=null\)/,
+      matcher: /available:!0\}(?:,[^;]*?)?;if\([A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\)!=null\)/,
     },
     {
       label: "verified main computer-use availability",
@@ -887,7 +992,15 @@ async function verifyExtractedPatch(root, summary) {
     {
       label: "verified main in-app browser route fallback",
       files: mainFiles,
-      matcher: /new [A-Za-z_$][\w$]*\(t=>t\.conversationId===e\.conversationId&&this\.delegate\?\.isWindowAlive\(e\.windowId\)===!0\?this\.getOrCreateBrowserUseHost\(e\):null/,
+      // Accept either the legacy patched form (canServeTurnForBrowserRoute rewrite)
+      // or the newer native `ensureSessionRoute` form, which already performs the
+      // window-alive check the legacy patch was adding.
+      matcher: /new [A-Za-z_$][\w$]*\((?:t|e)=>(?:t\.conversationId===e\.conversationId&&this\.delegate\?\.isWindowAlive\(e\.windowId\)===!0|this\.ensureSessionRoute\(e\))\?this\.get(?:OrCreate)?BrowserUseHost\(e\):null/,
+    },
+    {
+      label: "verified main computer-use auto-install descriptor",
+      files: mainFiles,
+      matcher: /\{forceReload:!0,installWhenMissing:!0,name:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?,isAvailable:\(\{features:[A-Za-z_$][\w$]*,platform:[A-Za-z_$][\w$]*\}\)=>[A-Za-z_$][\w$]*===`darwin`&&[A-Za-z_$][\w$]*\.computerUse,migrate:[A-Za-z_$][\w$]*\}/,
     },
   ];
 
@@ -957,7 +1070,9 @@ async function ensureRuntimeBundledMarketplace(appPath, summary) {
     summary.changed.push("runtime bundled marketplace: marketplace.json");
   }
 
-  await copyBundle(sourcePlugin, join(runtimeRoot, "plugins", "computer-use"));
+  const runtimePlugin = join(runtimeRoot, "plugins", "computer-use");
+  await copyBundle(sourcePlugin, runtimePlugin);
+  removeQuarantine(runtimePlugin);
   summary.changed.push("runtime bundled marketplace: computer-use plugin");
   await ensureMarketplaceEntry(runtimeMarketplace, summary, "runtime bundled marketplace");
 }
@@ -1033,6 +1148,9 @@ async function ensureStableComputerUseInstall(appPath, summary) {
   await rm(targetApp, { recursive: true, force: true });
   await mkdir(dirname(targetApp), { recursive: true });
   run("ditto", [sourceApp, targetApp]);
+  // The helper is copied from the (possibly quarantined) app bundle. Strip quarantine
+  // so Gatekeeper does not report "Codex Computer Use is broken" when Codex launches it.
+  removeQuarantine(targetApp);
   summary.changed.push("stable computer-use app");
   return targetApp;
 }
@@ -1050,6 +1168,9 @@ async function ensureUserPluginInstall(appPath, summary) {
   const cacheRoot = join(codexHome, "plugins", "cache", "openai-bundled", "computer-use", manifest.version);
   await mkdir(dirname(cacheRoot), { recursive: true });
   await copyBundle(sourcePlugin, cacheRoot);
+  // Codex starts the computer-use MCP server by launching the bundled helper from this
+  // cache dir, so strip quarantine here too or Gatekeeper flags it as broken on launch.
+  removeQuarantine(cacheRoot);
   summary.changed.push(`plugin cache: computer-use ${manifest.version}`);
 
   const configPath = join(codexHome, "config.toml");
@@ -1158,6 +1279,67 @@ async function checkJs(files) {
   for (const file of files) run(process.execPath, ["--check", file], { capture: true });
 }
 
+// Entitlements that reference the original Apple Developer team. Ad-hoc signing has
+// no team, so keeping these makes the signature invalid; we drop them on re-sign.
+const TEAM_SCOPED_ENTITLEMENTS = [
+  "com.apple.application-identifier",
+  "com.apple.developer.team-identifier",
+  "keychain-access-groups",
+  "com.apple.security.application-groups",
+];
+
+const FALLBACK_ENTITLEMENTS = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>com.apple.security.cs.allow-jit</key><true/>
+\t<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+\t<key>com.apple.security.cs.disable-library-validation</key><true/>
+\t<key>com.apple.security.automation.apple-events</key><true/>
+</dict>
+</plist>
+`;
+
+function readOriginalEntitlementsXml(appPath) {
+  try {
+    const out = run("codesign", ["-d", "--entitlements", "-", "--xml", appPath], { capture: true });
+    const start = out.indexOf("<?xml");
+    if (start === -1) return null;
+    return out.slice(start).trim();
+  } catch {
+    return null;
+  }
+}
+
+// Build an ad-hoc-friendly entitlements file from the app's original entitlements:
+// keep the runtime/device/automation capabilities Electron + Computer Use need, drop
+// team-scoped keys, and allow ad-hoc libraries to load under the hardened runtime.
+async function buildAdhocEntitlements(appPath, tmp) {
+  const entPath = join(tmp, "adhoc-entitlements.plist");
+  const xml = readOriginalEntitlementsXml(appPath);
+  if (xml == null) {
+    await writeText(entPath, FALLBACK_ENTITLEMENTS);
+    return entPath;
+  }
+  await writeText(entPath, xml);
+  for (const key of TEAM_SCOPED_ENTITLEMENTS) {
+    spawnSync("/usr/libexec/PlistBuddy", ["-c", `Delete :${key}`, entPath], { stdio: "ignore" });
+  }
+  spawnSync("/usr/libexec/PlistBuddy", [
+    "-c",
+    "Add :com.apple.security.cs.disable-library-validation bool true",
+    entPath,
+  ], { stdio: "ignore" });
+  return entPath;
+}
+
+// Ad-hoc-signed apps are not notarized. A lingering com.apple.quarantine attribute
+// (present on freshly downloaded apps) makes Gatekeeper report the patched app as
+// "damaged" and offer to move it to the Trash. Strip it so the app launches.
+function removeQuarantine(appPath) {
+  spawnSync("xattr", ["-dr", "com.apple.quarantine", appPath], { stdio: "ignore" });
+}
+
 async function main() {
   const { appPath: sourceAppPath, options } = parseArgs(process.argv.slice(2));
   if (options.listBackups) {
@@ -1186,6 +1368,9 @@ async function main() {
       : "Warning: the patched copy will be ad-hoc signed; the original app remains untouched.";
     console.warn(warning);
   }
+  if (!options.codesign && !options.dryRun) {
+    console.warn("Warning: --no-codesign leaves the original signature over modified files. On Apple Silicon the app will fail to launch (\"damaged\"). Re-sign manually or drop --no-codesign.");
+  }
 
   const tmp = await mkdtemp(join(tmpdir(), "codex-computer-use-patch-"));
   const work = join(tmp, "app");
@@ -1199,6 +1384,7 @@ async function main() {
     run("npx", ["--yes", "@electron/asar", "extract", asarPath, work]);
     await patchMainFeatureAvailability(work, summary);
     await patchUseModelSettings(work, summary);
+    await patchPluginAvailabilityHooks(work, summary);
     await patchInstallFlow(work, summary);
     await patchAuthDetailGate(work, summary);
     await patchComputerUseSettings(work, summary);
@@ -1233,9 +1419,11 @@ async function main() {
       run("npx", packArgs);
       plistSetAsarHash(infoPlist, asarHeaderHash(asarPath));
       if (options.codesign) {
-        run("codesign", ["--force", "--deep", "--sign", "-", appPath]);
+        const entitlements = await buildAdhocEntitlements(appPath, tmp);
+        run("codesign", ["--force", "--deep", "--options", "runtime", "--entitlements", entitlements, "--sign", "-", appPath]);
         run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
       }
+      removeQuarantine(appPath);
     }
 
     console.log(`Changed: ${summary.changed.length}`);

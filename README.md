@@ -1,6 +1,8 @@
 # Codex Computer Use Patch
 
-Reusable patcher for packaged `Codex.app` builds. It forces the Computer Use plugin to stay visible in plugin UI and settings, keeps Browser/IAB enabled in the patched app, tolerates stale tool-call events, renders Computer Use calls through the generic MCP row to avoid the chat error screen, keeps the bundled marketplace entry present, installs the native Computer Use runtime into `~/.codex`, updates Electron ASAR integrity, and ad-hoc signs the app.
+Reusable patcher for packaged `Codex.app` builds. It forces the Computer Use plugin to stay visible in plugin UI and settings, keeps Browser/IAB and external browser (Google Chrome) Control availability enabled in the patched app, tolerates stale tool-call events, renders Computer Use calls through the generic MCP row to avoid the chat error screen, keeps the bundled marketplace entry present, installs the native Computer Use runtime into `~/.codex`, updates Electron ASAR integrity, ad-hoc signs the app (preserving the runtime/automation/device entitlements Electron and Computer Use need), and clears the `com.apple.quarantine` attribute so Gatekeeper does not flag the re-signed app as damaged.
+
+The patcher rewrites the shared plugin-availability hooks (`use-is-plugins-enabled-*.js`) so Computer Use, in-app browser, and external Google Chrome control all report as available. This removes the `Control > Google Chrome > Disabled by your organization or unavailable in your region` row that otherwise appears even on a patched app when the feature is gated by org policy, region, or a Statsig flag.
 
 > **Warning:** This project is for educational and research purposes only. Patching `Codex.app` is unsupported, may violate OpenAI/Codex terms or platform policies, can break app functionality, and could result in loss of access, account suspension, or a ban. Use at your own risk.
 
@@ -51,3 +53,25 @@ By default, patching now stores a full pre-patch app snapshot at `Codex.app.patc
 The patcher also updates `~/.codex/config.toml` so `computer-use@openai-bundled`, `[features].computer_use`, and the Computer Use `turn-ended` notify hook point at a stable signed runtime under `~/.codex/computer-use`.
 
 Quit and reopen Codex after patching. Already-open renderer processes keep the old JavaScript in memory.
+
+## "Codex is damaged and can't be opened" / moved to Trash
+
+This is macOS Gatekeeper, not a broken patch. A re-signed app is ad-hoc signed (not notarized), so if it still carries the `com.apple.quarantine` attribute Gatekeeper reports it as damaged and offers to move it to the Trash. The patcher now strips that attribute automatically, but if you already patched an app before this fix (or you copied/downloaded it again afterward), clear it manually:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Codex.app
+```
+
+If you already clicked "Move to Trash", drag `Codex.app` back out of the Trash first, then run the command above. On Apple Silicon, do not use `--no-codesign`: it leaves the original Developer ID signature over modified files, which the kernel rejects as damaged with no way to launch.
+
+## "Codex Computer Use is broken" on every launch
+
+Codex starts the Computer Use MCP server (and the `turn-ended` notify hook) by launching the bundled `Codex Computer Use.app` helper from `~/.codex`. The patcher copies that helper out of the app bundle *before* it de-quarantines the bundle, so on a freshly downloaded app the copies in `~/.codex` could keep their `com.apple.quarantine` attribute and Gatekeeper flags the helper as broken every time Codex opens.
+
+The patcher now strips quarantine from every installed helper copy (the stable runtime, the plugin cache, and the runtime marketplace). To repair an install that already hit this, just re-run the patcher (a pristine backup already exists, so skip making another):
+
+```sh
+./patch-codex-computer-use.mjs --no-backup /Applications/Codex.app
+```
+
+That reinstalls the de-quarantined helper into `~/.codex/computer-use` and `~/.codex/plugins/cache`, keeping its original OpenAI Developer ID signature (which it needs for its `application-groups`/`apple-events` entitlements). If the helper was moved to the Trash, the re-run restores it. Then quit and reopen Codex.
