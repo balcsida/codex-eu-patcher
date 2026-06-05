@@ -31,13 +31,25 @@ name:"computer-use"
 }
 }`.replace(/\n/g, "");
 
+const AUTO_PATCH_LABEL = "com.codex-eu-patcher.autopatch";
+const PATCH_MARKER_KEY = "CodexEUPatcherApplied";
+const CODEX_EU_PATCHER_STAMP = "computer-use-auto-repatch-v1";
+
 const usage = `Usage:
   ./patch-codex-computer-use.mjs /path/to/Codex.app
   ./patch-codex-computer-use.mjs --unpatch /path/to/Codex.app
+  ./patch-codex-computer-use.mjs --install-auto-patch /Applications/Codex.app
+  ./patch-codex-computer-use.mjs --uninstall-auto-patch
 
 Options:
   --dry-run       Extract and patch temp files only
   --copy-to PATH  Copy Codex.app to PATH first, then patch the copy
+  --install-auto-patch
+                  Install a per-user LaunchAgent that re-patches Codex updates
+  --uninstall-auto-patch
+                  Remove the per-user auto-patch LaunchAgent
+  --auto-patch-service
+                  Internal LaunchAgent mode; patch only when the marker is stale
   --unpatch       Restore the app from the latest pre-patch backup
   --from PATH     Restore from a specific backup directory or .app bundle
   --list-backups  List known backups for the app and exit
@@ -142,6 +154,78 @@ function asarPathFor(appPath) {
 
 function infoPlistPathFor(appPath) {
   return join(appPath, "Contents", "Info.plist");
+}
+
+function xmlEscape(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function launchAgentPlist({
+  nodePath,
+  patcherPath,
+  appPath,
+  logOut,
+  logErr,
+  startInterval = 1800,
+}) {
+  const args = [nodePath, patcherPath, "--auto-patch-service", appPath];
+  const programArguments = args
+    .map((arg) => `\t\t<string>${xmlEscape(arg)}</string>`)
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>Label</key>
+\t<string>${xmlEscape(AUTO_PATCH_LABEL)}</string>
+\t<key>ProgramArguments</key>
+\t<array>
+${programArguments}
+\t</array>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>StartInterval</key>
+\t<integer>${startInterval}</integer>
+\t<key>StandardOutPath</key>
+\t<string>${xmlEscape(logOut)}</string>
+\t<key>StandardErrorPath</key>
+\t<string>${xmlEscape(logErr)}</string>
+</dict>
+</plist>
+`;
+}
+
+function plistReadString(infoPlist, key) {
+  const result = spawnSync("/usr/libexec/PlistBuddy", ["-c", `Print :${key}`, infoPlist], {
+    encoding: "utf8",
+  });
+  if (result.status !== 0) return null;
+  return result.stdout.trim();
+}
+
+function plistSetString(infoPlist, key, value) {
+  const set = spawnSync("/usr/libexec/PlistBuddy", [
+    "-c",
+    `Set :${key} ${value}`,
+    infoPlist,
+  ], { stdio: "ignore" });
+  if (set.status === 0) return;
+  run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string ${value}`, infoPlist]);
+}
+
+async function isPatchMarkerCurrent(appPath) {
+  const infoPlist = infoPlistPathFor(appPath);
+  if (!existsSync(infoPlist)) return false;
+  return plistReadString(infoPlist, PATCH_MARKER_KEY) === CODEX_EU_PATCHER_STAMP;
+}
+
+async function writePatchMarker(appPath) {
+  plistSetString(infoPlistPathFor(appPath), PATCH_MARKER_KEY, CODEX_EU_PATCHER_STAMP);
 }
 
 function backupRootForApp(appPath) {
@@ -1439,7 +1523,16 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+export {
+  isPatchMarkerCurrent,
+  launchAgentPlist,
+  usage,
+  writePatchMarker,
+};
+
+if (process.env.CODEX_EU_PATCHER_TEST !== "1") {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+}
