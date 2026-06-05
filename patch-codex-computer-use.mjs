@@ -70,6 +70,9 @@ function parseArgs(argv) {
     unpatch: false,
     restoreFrom: null,
     listBackups: false,
+    installAutoPatch: false,
+    uninstallAutoPatch: false,
+    autoPatchService: false,
   };
   let appPath = null;
   for (let i = 0; i < argv.length; i += 1) {
@@ -91,6 +94,12 @@ function parseArgs(argv) {
       options.restoreFrom = resolve(arg.slice("--from=".length));
     } else if (arg === "--list-backups") {
       options.listBackups = true;
+    } else if (arg === "--install-auto-patch") {
+      options.installAutoPatch = true;
+    } else if (arg === "--uninstall-auto-patch") {
+      options.uninstallAutoPatch = true;
+    } else if (arg === "--auto-patch-service") {
+      options.autoPatchService = true;
     } else if (arg === "--no-backup") options.backup = false;
     else if (arg === "--no-codesign") options.codesign = false;
     else if (arg === "--allow-missing") options.allowMissing = true;
@@ -106,7 +115,10 @@ function parseArgs(argv) {
       throw new Error(`Unexpected argument: ${arg}`);
     }
   }
-  return { appPath: resolve(appPath ?? "Codex.app"), options };
+  const defaultAppPath = options.installAutoPatch || options.autoPatchService
+    ? "/Applications/Codex.app"
+    : "Codex.app";
+  return { appPath: resolve(appPath ?? defaultAppPath), options };
 }
 
 function run(cmd, args, opts = {}) {
@@ -288,6 +300,14 @@ async function isPatchMarkerCurrent(appPath) {
 
 async function writePatchMarker(appPath) {
   plistSetString(infoPlistPathFor(appPath), PATCH_MARKER_KEY, CODEX_EU_PATCHER_STAMP);
+}
+
+function deletePatchMarker(appPath) {
+  spawnSync("/usr/libexec/PlistBuddy", [
+    "-c",
+    `Delete :${PATCH_MARKER_KEY}`,
+    infoPlistPathFor(appPath),
+  ], { stdio: "ignore" });
 }
 
 function backupRootForApp(appPath) {
@@ -1509,16 +1529,7 @@ async function runAutoPatchService(appPath, {
   }
 }
 
-async function main() {
-  const { appPath: sourceAppPath, options } = parseArgs(process.argv.slice(2));
-  if (options.listBackups) {
-    await printBackupRecords(sourceAppPath);
-    return;
-  }
-  if (options.unpatch) {
-    await unpatchApp(sourceAppPath, options);
-    return;
-  }
+async function patchApp(sourceAppPath, options) {
   if (options.restoreFrom != null) throw new Error("--from can only be used with --unpatch");
 
   let appPath = sourceAppPath;
@@ -1587,10 +1598,16 @@ async function main() {
       if (unpackGlob != null) packArgs.push("--unpack", unpackGlob);
       run("npx", packArgs);
       plistSetAsarHash(infoPlist, asarHeaderHash(asarPath));
-      if (options.codesign) {
-        const entitlements = await buildAdhocEntitlements(appPath, tmp);
-        run("codesign", ["--force", "--deep", "--options", "runtime", "--entitlements", entitlements, "--sign", "-", appPath]);
-        run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+      await writePatchMarker(appPath);
+      try {
+        if (options.codesign) {
+          const entitlements = await buildAdhocEntitlements(appPath, tmp);
+          run("codesign", ["--force", "--deep", "--options", "runtime", "--entitlements", entitlements, "--sign", "-", appPath]);
+          run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+        }
+      } catch (error) {
+        deletePatchMarker(appPath);
+        throw error;
       }
       removeQuarantine(appPath);
     }
@@ -1608,11 +1625,44 @@ async function main() {
   }
 }
 
+async function main() {
+  const { appPath: sourceAppPath, options } = parseArgs(process.argv.slice(2));
+  if (options.listBackups) {
+    await printBackupRecords(sourceAppPath);
+    return;
+  }
+  if (options.unpatch) {
+    await unpatchApp(sourceAppPath, options);
+    return;
+  }
+  if (options.installAutoPatch) {
+    const paths = await installAutoPatchAgent(sourceAppPath);
+    console.log(`Installed auto-patch LaunchAgent: ${paths.plistPath}`);
+    console.log(`Logs: ${paths.logOut}`);
+    console.log(`Errors: ${paths.logErr}`);
+    return;
+  }
+  if (options.uninstallAutoPatch) {
+    const paths = await uninstallAutoPatchAgent();
+    console.log(`Removed auto-patch LaunchAgent: ${paths.plistPath}`);
+    return;
+  }
+  if (options.autoPatchService) {
+    process.exitCode = await runAutoPatchService(sourceAppPath, {
+      patchApp: (appPath) => patchApp(appPath, options),
+    });
+    return;
+  }
+  await patchApp(sourceAppPath, options);
+}
+
 export {
   autoPatchAgentPaths,
   installAutoPatchAgent,
   isPatchMarkerCurrent,
   launchAgentPlist,
+  parseArgs,
+  patchApp,
   runAutoPatchService,
   uninstallAutoPatchAgent,
   usage,

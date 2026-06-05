@@ -221,3 +221,20 @@ if (!calls.some(([cmd, args]) => cmd === "launchctl" && args[0] === "kickstart")
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("parseArgs recognizes auto-patch CLI modes", () => {
+  const result = runPatcherExpression(`
+const install = patcher.parseArgs(["--install-auto-patch", "/Applications/Codex.app"]);
+if (!install.options.installAutoPatch) throw new Error("install mode not parsed");
+if (install.appPath !== "/Applications/Codex.app") throw new Error(\`unexpected install path: \${install.appPath}\`);
+
+const uninstall = patcher.parseArgs(["--uninstall-auto-patch"]);
+if (!uninstall.options.uninstallAutoPatch) throw new Error("uninstall mode not parsed");
+
+const service = patcher.parseArgs(["--auto-patch-service", "/Applications/Codex.app"]);
+if (!service.options.autoPatchService) throw new Error("service mode not parsed");
+if (service.appPath !== "/Applications/Codex.app") throw new Error(\`unexpected service path: \${service.appPath}\`);
+`);
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
