@@ -161,3 +161,63 @@ if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("marker wa
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("auto-patch agent paths live under the user Library", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-agent-paths-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+const paths = patcher.autoPatchAgentPaths("/Applications/Codex.app");
+if (paths.plistPath !== ${JSON.stringify(join(root, "Library", "LaunchAgents", "com.codex-eu-patcher.autopatch.plist"))}) {
+  throw new Error(\`unexpected plist path: \${paths.plistPath}\`);
+}
+if (paths.logOut !== ${JSON.stringify(join(root, "Library", "Logs", "codex-eu-patcher-auto.out.log"))}) {
+  throw new Error(\`unexpected stdout path: \${paths.logOut}\`);
+}
+if (paths.logErr !== ${JSON.stringify(join(root, "Library", "Logs", "codex-eu-patcher-auto.err.log"))}) {
+  throw new Error(\`unexpected stderr path: \${paths.logErr}\`);
+}
+`,
+      { HOME: root },
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("install auto-patch agent writes plist and bootstraps job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-agent-install-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+import { readFile } from "node:fs/promises";
+
+const calls = [];
+await patcher.installAutoPatchAgent("/Applications/Codex.app", {
+  nodePath: "/usr/local/bin/node",
+  patcherPath: "/tmp/patch-codex-computer-use.mjs",
+  runCommand: (cmd, args) => calls.push([cmd, args]),
+});
+
+const paths = patcher.autoPatchAgentPaths("/Applications/Codex.app");
+const plist = await readFile(paths.plistPath, "utf8");
+if (!plist.includes("/usr/local/bin/node")) throw new Error("node path not written");
+if (!plist.includes("/tmp/patch-codex-computer-use.mjs")) throw new Error("patcher path not written");
+if (!plist.includes("--auto-patch-service")) throw new Error("service flag not written");
+if (!calls.some(([cmd, args]) => cmd === "launchctl" && args[0] === "bootstrap")) {
+  throw new Error(\`bootstrap not called: \${JSON.stringify(calls)}\`);
+}
+if (!calls.some(([cmd, args]) => cmd === "launchctl" && args[0] === "kickstart")) {
+  throw new Error(\`kickstart not called: \${JSON.stringify(calls)}\`);
+}
+`,
+      { HOME: root },
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

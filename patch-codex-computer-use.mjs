@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { join, resolve, relative, dirname, basename } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const FALLBACK_PLUGIN = `{
 composerIconPath:null,
@@ -198,6 +199,67 @@ ${programArguments}
 </dict>
 </plist>
 `;
+}
+
+function autoPatchAgentPaths(_appPath, { homeDir = process.env.HOME || homedir() } = {}) {
+  return {
+    plistPath: join(homeDir, "Library", "LaunchAgents", `${AUTO_PATCH_LABEL}.plist`),
+    logOut: join(homeDir, "Library", "Logs", "codex-eu-patcher-auto.out.log"),
+    logErr: join(homeDir, "Library", "Logs", "codex-eu-patcher-auto.err.log"),
+  };
+}
+
+function launchAgentDomain() {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (uid == null) throw new Error("Cannot determine user id for launchctl domain");
+  return `gui/${uid}`;
+}
+
+function launchAgentServiceName() {
+  return `${launchAgentDomain()}/${AUTO_PATCH_LABEL}`;
+}
+
+function tryRunCommand(runCommand, cmd, args, opts = {}) {
+  try {
+    runCommand(cmd, args, opts);
+  } catch {
+    // launchctl bootout fails when the job is not loaded; install/uninstall are idempotent.
+  }
+}
+
+async function installAutoPatchAgent(appPath, {
+  nodePath = process.execPath,
+  patcherPath = fileURLToPath(import.meta.url),
+  runCommand = run,
+} = {}) {
+  const paths = autoPatchAgentPaths(appPath);
+  await mkdir(dirname(paths.plistPath), { recursive: true });
+  await mkdir(dirname(paths.logOut), { recursive: true });
+  await writeText(paths.plistPath, launchAgentPlist({
+    nodePath,
+    patcherPath,
+    appPath,
+    logOut: paths.logOut,
+    logErr: paths.logErr,
+  }));
+
+  const domain = launchAgentDomain();
+  tryRunCommand(runCommand, "launchctl", ["bootout", domain, paths.plistPath], { capture: true });
+  runCommand("launchctl", ["bootstrap", domain, paths.plistPath]);
+  runCommand("launchctl", ["enable", launchAgentServiceName()]);
+  runCommand("launchctl", ["kickstart", "-k", launchAgentServiceName()]);
+  return paths;
+}
+
+async function uninstallAutoPatchAgent({
+  runCommand = run,
+} = {}) {
+  const paths = autoPatchAgentPaths("/Applications/Codex.app");
+  tryRunCommand(runCommand, "launchctl", ["bootout", launchAgentDomain(), paths.plistPath], {
+    capture: true,
+  });
+  await rm(paths.plistPath, { force: true });
+  return paths;
 }
 
 function plistReadString(infoPlist, key) {
@@ -1547,9 +1609,12 @@ async function main() {
 }
 
 export {
+  autoPatchAgentPaths,
+  installAutoPatchAgent,
   isPatchMarkerCurrent,
   launchAgentPlist,
   runAutoPatchService,
+  uninstallAutoPatchAgent,
   usage,
   writePatchMarker,
 };
