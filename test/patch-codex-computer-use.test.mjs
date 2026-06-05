@@ -125,7 +125,7 @@ if (called) throw new Error("current app should not be patched");
   }
 });
 
-test("auto-patch service patches stale bundles and writes marker", async () => {
+test("auto-patch service calls patchApp for stale bundles", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-service-stale-test-"));
   try {
     const result = runPatcherExpression(
@@ -147,12 +147,57 @@ let calls = 0;
 const code = await patcher.runAutoPatchService(app, {
   patchApp: async () => {
     calls += 1;
+    await patcher.writePatchMarker(app);
   },
   log: () => {},
 });
 if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
 if (calls !== 1) throw new Error(\`expected one patch call, got \${calls}\`);
 if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("marker was not written");
+`,
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("auto-patch service leaves marker writes to patchApp", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-service-marker-owner-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const app = join(${JSON.stringify(root)}, "Codex.app");
+const contents = join(app, "Contents");
+const infoPlist = join(contents, "Info.plist");
+await mkdir(contents, { recursive: true });
+await writeFile(infoPlist, \`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+\`);
+
+const code = await patcher.runAutoPatchService(app, {
+  patchApp: async () => {
+    await patcher.writePatchMarker(app);
+    const marker = spawnSync("/usr/libexec/PlistBuddy", [
+      "-c",
+      "Set :CodexEUPatcherApplied patchApp-owned",
+      infoPlist,
+    ]);
+    if (marker.status !== 0) throw new Error("failed to set patchApp marker");
+  },
+  log: () => {},
+});
+if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
+const plist = await readFile(infoPlist, "utf8");
+if (!plist.includes("patchApp-owned")) throw new Error("service overwrote patchApp marker");
 `,
     );
 

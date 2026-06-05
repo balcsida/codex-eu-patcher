@@ -1520,7 +1520,6 @@ async function runAutoPatchService(appPath, {
   }
   try {
     await patchApp(appPath);
-    await writePatchMarker(appPath);
     log(`Codex auto-patch completed: ${appPath}`);
     return 0;
   } catch (error) {
