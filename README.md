@@ -34,10 +34,35 @@ Check what restore points are available:
 ./patch-codex-computer-use.mjs --list-backups /Applications/Codex.app
 ```
 
+Install a per-user LaunchAgent that re-runs the patcher after Codex Desktop installs a new version:
+
+```sh
+./patch-codex-computer-use.mjs --install-auto-patch /Applications/Codex.app
+```
+
+Remove the LaunchAgent:
+
+```sh
+./patch-codex-computer-use.mjs --uninstall-auto-patch
+```
+
+The LaunchAgent runs at login and periodically. A successful patch writes a `CodexEUPatcherApplied` marker into `Contents/Info.plist`; if a Sparkle update replaces `Codex.app`, the marker disappears and the next LaunchAgent run patches the fresh bundle. If patching fails, the marker is left stale so the next run retries.
+
+Auto-patch logs:
+
+```sh
+tail -f ~/Library/Logs/codex-eu-patcher-auto.out.log
+tail -f ~/Library/Logs/codex-eu-patcher-auto.err.log
+```
+
 Useful flags:
 
 ```sh
 --copy-to PATH  copy Codex.app to PATH first, then patch the copy
+--install-auto-patch
+                install a per-user LaunchAgent that re-patches Codex updates
+--uninstall-auto-patch
+                remove the per-user auto-patch LaunchAgent
 --unpatch       restore the app from the latest pre-patch backup
 --from PATH     restore from a specific backup directory or .app bundle
 --list-backups  list known backups for the app and exit
