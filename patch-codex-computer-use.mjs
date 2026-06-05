@@ -405,6 +405,15 @@ async function patchMainFeatureAvailability(root, summary) {
       "main default control availability",
       changes,
     );
+    // Computer Use's managed screenshot service refuses to start unless appshots is
+    // enabled, so forcing computerUse on without appshots makes the feature look broken.
+    text = replaceOnce(
+      text,
+      /ambientSuggestions:!1,appshotsEnabled:!1/g,
+      "ambientSuggestions:!1,appshotsEnabled:!0",
+      "main default appshots availability",
+      changes,
+    );
     text = replaceOnce(
       text,
       /function\s+([A-Za-z_$][\w$]*)\(e,\{env:[^)]*?platform:[^)]*?\}=\{\}\)\{return[\s\S]*?CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE[\s\S]*?\}\}function\s+([A-Za-z_$][\w$]*)\(/,
@@ -447,6 +456,15 @@ async function patchMainFeatureAvailability(root, summary) {
       ),
       "inAppBrowserUse:!0,inAppBrowserUseAllowed:!0,browserPane:!0",
       "main renderer browser availability ipc",
+      changes,
+    );
+    // Keep appshots enabled when the renderer reports resolved feature availability,
+    // so it can't disable the Computer Use screenshot service after we force it on.
+    text = replaceOnce(
+      text,
+      new RegExp(String.raw`appshotsEnabled:(${idPattern()})\.appshotsEnabled`, "g"),
+      "appshotsEnabled:!0",
+      "main renderer appshots availability ipc",
       changes,
     );
     text = replaceOnce(
@@ -983,6 +1001,11 @@ async function verifyExtractedPatch(root, summary) {
       label: "verified main in-app browser availability",
       files: mainFiles,
       matcher: /browserPane:!0,inAppBrowserUse:!0,inAppBrowserUseAllowed:!0/,
+    },
+    {
+      label: "verified main appshots availability",
+      files: mainFiles,
+      matcher: /ambientSuggestions:!1,appshotsEnabled:!0/,
     },
     {
       label: "verified main in-app browser backend allow-list",

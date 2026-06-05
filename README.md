@@ -1,5 +1,7 @@
 # Codex Computer Use Patch
 
+> **Note:** Manually grant Accessibility and Screen Recording permissions for **appshots** (System Settings → Privacy & Security) so Computer Use screenshots can start.
+
 Reusable patcher for packaged `Codex.app` builds. It forces the Computer Use plugin to stay visible in plugin UI and settings, keeps Browser/IAB and external browser (Google Chrome) Control availability enabled in the patched app, tolerates stale tool-call events, renders Computer Use calls through the generic MCP row to avoid the chat error screen, keeps the bundled marketplace entry present, installs the native Computer Use runtime into `~/.codex`, updates Electron ASAR integrity, ad-hoc signs the app (preserving the runtime/automation/device entitlements Electron and Computer Use need), and clears the `com.apple.quarantine` attribute so Gatekeeper does not flag the re-signed app as damaged.
 
 The patcher rewrites the shared plugin-availability hooks (`use-is-plugins-enabled-*.js`) so Computer Use, in-app browser, and external Google Chrome control all report as available. This removes the `Control > Google Chrome > Disabled by your organization or unavailable in your region` row that otherwise appears even on a patched app when the feature is gated by org policy, region, or a Statsig flag.
