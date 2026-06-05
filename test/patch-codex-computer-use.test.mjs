@@ -6,6 +6,9 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 
 const patcherPath = resolve("patch-codex-computer-use.mjs");
+const plistBuddyTestOptions = {
+  skip: process.platform !== "darwin" ? "requires /usr/libexec/PlistBuddy" : false,
+};
 
 function runPatcherExpression(expression, extraEnv = {}) {
   return spawnSync(
@@ -51,12 +54,15 @@ if (!plist.includes("/usr/local/bin/node")) throw new Error("missing node path")
 if (!plist.includes("/tmp/Codex &amp; Patch/patch-codex-computer-use.mjs")) throw new Error("missing escaped patcher path");
 if (!plist.includes("--auto-patch-service")) throw new Error("missing service mode");
 if (!plist.includes("/Applications/Codex.app")) throw new Error("missing app path");
+if (!plist.includes("<key>EnvironmentVariables</key>")) throw new Error("missing environment variables");
+if (!plist.includes("<key>PATH</key>")) throw new Error("missing PATH environment");
+if (!plist.includes("/usr/local/bin")) throw new Error("missing node directory in PATH");
 `);
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test("marker freshness checks current stamp", async () => {
+test("marker freshness checks current stamp and code signature", plistBuddyTestOptions, async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-marker-test-"));
   try {
     const result = runPatcherExpression(
@@ -76,7 +82,9 @@ await writeFile(join(contents, "Info.plist"), \`<?xml version="1.0" encoding="UT
 
 if (await patcher.isPatchMarkerCurrent(app) !== false) throw new Error("fresh app should be stale");
 await patcher.writePatchMarker(app);
-if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("written marker should be current");
+if (await patcher.isPatchMarkerCurrent(app, { verifySignature: () => true }) !== true) throw new Error("written marker should be current");
+if (await patcher.isPatchMarkerCurrent(app, { verifySignature: () => false }) !== false) throw new Error("unsigned marker should be stale");
+if (await patcher.isPatchMarkerCurrent(app, { verifySignature: () => true, verifyQuarantine: () => false }) !== false) throw new Error("quarantined marker should be stale");
 const plist = await readFile(join(contents, "Info.plist"), "utf8");
 if (!plist.includes("CodexEUPatcherApplied")) throw new Error("marker key was not written");
 `,
@@ -88,7 +96,7 @@ if (!plist.includes("CodexEUPatcherApplied")) throw new Error("marker key was no
   }
 });
 
-test("auto-patch service skips bundles with a current marker", async () => {
+test("auto-patch service skips bundles with a current marker", plistBuddyTestOptions, async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-service-current-test-"));
   try {
     const result = runPatcherExpression(
@@ -109,6 +117,7 @@ await patcher.writePatchMarker(app);
 
 let called = false;
 const code = await patcher.runAutoPatchService(app, {
+  isCurrent: async () => true,
   patchApp: async () => {
     called = true;
   },
@@ -125,7 +134,7 @@ if (called) throw new Error("current app should not be patched");
   }
 });
 
-test("auto-patch service calls patchApp for stale bundles", async () => {
+test("auto-patch service calls patchApp for stale bundles", plistBuddyTestOptions, async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-service-stale-test-"));
   try {
     const result = runPatcherExpression(
@@ -145,6 +154,7 @@ await writeFile(join(contents, "Info.plist"), \`<?xml version="1.0" encoding="UT
 
 let calls = 0;
 const code = await patcher.runAutoPatchService(app, {
+  isCurrent: async () => false,
   patchApp: async () => {
     calls += 1;
     await patcher.writePatchMarker(app);
@@ -153,7 +163,7 @@ const code = await patcher.runAutoPatchService(app, {
 });
 if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
 if (calls !== 1) throw new Error(\`expected one patch call, got \${calls}\`);
-if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("marker was not written");
+if (await patcher.isPatchMarkerCurrent(app, { verifySignature: () => true, verifyQuarantine: () => true }) !== true) throw new Error("marker was not written");
 `,
     );
 
@@ -163,7 +173,7 @@ if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("marker wa
   }
 });
 
-test("auto-patch service leaves marker writes to patchApp", async () => {
+test("auto-patch service leaves marker writes to patchApp", plistBuddyTestOptions, async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-service-marker-owner-test-"));
   try {
     const result = runPatcherExpression(
@@ -184,6 +194,7 @@ await writeFile(infoPlist, \`<?xml version="1.0" encoding="UTF-8"?>
 \`);
 
 const code = await patcher.runAutoPatchService(app, {
+  isCurrent: async () => false,
   patchApp: async () => {
     await patcher.writePatchMarker(app);
     const marker = spawnSync("/usr/libexec/PlistBuddy", [
@@ -198,6 +209,36 @@ const code = await patcher.runAutoPatchService(app, {
 if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
 const plist = await readFile(infoPlist, "utf8");
 if (!plist.includes("patchApp-owned")) throw new Error("service overwrote patchApp marker");
+`,
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("auto-patch service disables backups for automatic retries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-service-options-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+
+const app = join(${JSON.stringify(root)}, "Codex.app");
+await mkdir(app, { recursive: true });
+
+let receivedOptions = null;
+const code = await patcher.runAutoPatchService(app, {
+  isCurrent: async () => false,
+  patchApp: async (_app, options) => {
+    receivedOptions = options;
+  },
+  log: () => {},
+});
+if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
+if (receivedOptions?.backup !== false) throw new Error(\`expected backup false, got \${JSON.stringify(receivedOptions)}\`);
 `,
     );
 

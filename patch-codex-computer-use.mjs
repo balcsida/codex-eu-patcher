@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdtemp, rm, cp, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, resolve, relative, dirname, basename } from "node:path";
+import { join, resolve, relative, dirname, basename, delimiter } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -178,6 +178,20 @@ function xmlEscape(text) {
     .replace(/'/g, "&apos;");
 }
 
+function launchAgentPathEnvironment(nodePath, currentPath = process.env.PATH ?? "") {
+  const candidates = [
+    dirname(nodePath),
+    ...currentPath.split(delimiter),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ];
+  return [...new Set(candidates.filter(Boolean))].join(delimiter);
+}
+
 function launchAgentPlist({
   nodePath,
   patcherPath,
@@ -185,11 +199,13 @@ function launchAgentPlist({
   logOut,
   logErr,
   startInterval = 1800,
+  pathEnvironment = process.env.PATH ?? "",
 }) {
   const args = [nodePath, patcherPath, "--auto-patch-service", appPath];
   const programArguments = args
     .map((arg) => `\t\t<string>${xmlEscape(arg)}</string>`)
     .join("\n");
+  const pathValue = launchAgentPathEnvironment(nodePath, pathEnvironment);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -204,6 +220,11 @@ ${programArguments}
 \t<true/>
 \t<key>StartInterval</key>
 \t<integer>${startInterval}</integer>
+\t<key>EnvironmentVariables</key>
+\t<dict>
+\t\t<key>PATH</key>
+\t\t<string>${xmlEscape(pathValue)}</string>
+\t</dict>
 \t<key>StandardOutPath</key>
 \t<string>${xmlEscape(logOut)}</string>
 \t<key>StandardErrorPath</key>
@@ -292,10 +313,16 @@ function plistSetString(infoPlist, key, value) {
   run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string ${value}`, infoPlist]);
 }
 
-async function isPatchMarkerCurrent(appPath) {
+async function isPatchMarkerCurrent(appPath, {
+  verifySignature = isCodeSignatureValid,
+  verifyQuarantine = isQuarantineCleared,
+} = {}) {
   const infoPlist = infoPlistPathFor(appPath);
   if (!existsSync(infoPlist)) return false;
-  return plistReadString(infoPlist, PATCH_MARKER_KEY) === CODEX_EU_PATCHER_STAMP;
+  if (plistReadString(infoPlist, PATCH_MARKER_KEY) !== CODEX_EU_PATCHER_STAMP) {
+    return false;
+  }
+  return await verifySignature(appPath) && await verifyQuarantine(appPath);
 }
 
 async function writePatchMarker(appPath) {
@@ -457,6 +484,15 @@ async function resolveRestoreBackup(appPath, restoreFrom) {
 
 function verifyCodesign(appPath) {
   run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], { capture: true });
+}
+
+function isCodeSignatureValid(appPath) {
+  try {
+    verifyCodesign(appPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function restoreFullAppBackup(appPath, record, dryRun) {
@@ -1506,20 +1542,29 @@ function removeQuarantine(appPath) {
   spawnSync("xattr", ["-dr", "com.apple.quarantine", appPath], { stdio: "ignore" });
 }
 
+function isQuarantineCleared(appPath) {
+  const result = spawnSync("xattr", ["-p", "com.apple.quarantine", appPath], {
+    stdio: "ignore",
+  });
+  return result.status !== 0;
+}
+
 async function runAutoPatchService(appPath, {
+  isCurrent = isPatchMarkerCurrent,
   patchApp,
+  patchOptions = { backup: false },
   log = console.log,
 } = {}) {
   if (!existsSync(appPath)) {
     log(`Codex app not found, skipping auto-patch: ${appPath}`);
     return 0;
   }
-  if (await isPatchMarkerCurrent(appPath)) {
+  if (await isCurrent(appPath)) {
     log(`Codex patch marker is current, skipping: ${appPath}`);
     return 0;
   }
   try {
-    await patchApp(appPath);
+    await patchApp(appPath, patchOptions);
     log(`Codex auto-patch completed: ${appPath}`);
     return 0;
   } catch (error) {
@@ -1648,7 +1693,7 @@ async function main() {
   }
   if (options.autoPatchService) {
     process.exitCode = await runAutoPatchService(sourceAppPath, {
-      patchApp: (appPath) => patchApp(appPath, options),
+      patchApp: (appPath, patchOptions) => patchApp(appPath, { ...options, ...patchOptions }),
     });
     return;
   }
