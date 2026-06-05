@@ -87,3 +87,77 @@ if (!plist.includes("CodexEUPatcherApplied")) throw new Error("marker key was no
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("auto-patch service skips bundles with a current marker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-service-current-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const app = join(${JSON.stringify(root)}, "Codex.app");
+const contents = join(app, "Contents");
+await mkdir(contents, { recursive: true });
+await writeFile(join(contents, "Info.plist"), \`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+\`);
+await patcher.writePatchMarker(app);
+
+let called = false;
+const code = await patcher.runAutoPatchService(app, {
+  patchApp: async () => {
+    called = true;
+  },
+  log: () => {},
+});
+if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
+if (called) throw new Error("current app should not be patched");
+`,
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("auto-patch service patches stale bundles and writes marker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-service-stale-test-"));
+  try {
+    const result = runPatcherExpression(
+      `
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const app = join(${JSON.stringify(root)}, "Codex.app");
+const contents = join(app, "Contents");
+await mkdir(contents, { recursive: true });
+await writeFile(join(contents, "Info.plist"), \`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+\`);
+
+let calls = 0;
+const code = await patcher.runAutoPatchService(app, {
+  patchApp: async () => {
+    calls += 1;
+  },
+  log: () => {},
+});
+if (code !== 0) throw new Error(\`expected exit 0, got \${code}\`);
+if (calls !== 1) throw new Error(\`expected one patch call, got \${calls}\`);
+if (await patcher.isPatchMarkerCurrent(app) !== true) throw new Error("marker was not written");
+`,
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

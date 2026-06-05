@@ -1424,6 +1424,29 @@ function removeQuarantine(appPath) {
   spawnSync("xattr", ["-dr", "com.apple.quarantine", appPath], { stdio: "ignore" });
 }
 
+async function runAutoPatchService(appPath, {
+  patchApp,
+  log = console.log,
+} = {}) {
+  if (!existsSync(appPath)) {
+    log(`Codex app not found, skipping auto-patch: ${appPath}`);
+    return 0;
+  }
+  if (await isPatchMarkerCurrent(appPath)) {
+    log(`Codex patch marker is current, skipping: ${appPath}`);
+    return 0;
+  }
+  try {
+    await patchApp(appPath);
+    await writePatchMarker(appPath);
+    log(`Codex auto-patch completed: ${appPath}`);
+    return 0;
+  } catch (error) {
+    log(`Codex auto-patch failed: ${error.message}`);
+    return 1;
+  }
+}
+
 async function main() {
   const { appPath: sourceAppPath, options } = parseArgs(process.argv.slice(2));
   if (options.listBackups) {
@@ -1526,6 +1549,7 @@ async function main() {
 export {
   isPatchMarkerCurrent,
   launchAgentPlist,
+  runAutoPatchService,
   usage,
   writePatchMarker,
 };
