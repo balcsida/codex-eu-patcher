@@ -592,7 +592,7 @@ async function patchPluginAvailabilityHooks(root, summary) {
     text = replaceOnce(
       text,
       new RegExp(
-        String.raw`function\s+(${idPattern()})\((\{enabled:[^}]*?isComputerUseFeatureEnabled:[^}]*?windowType:${idPattern()}\})\)\{return[\s\S]*?` + "`disabled`" + String.raw`\}`,
+        String.raw`function\s+(${idPattern()})\((\{(?=[^}]*\benabled:)(?=[^}]*\bwindowType:${idPattern()})(?:(?=[^}]*\bisComputerUseFeatureEnabled:)|(?=[^}]*\bisComputerUseGateEnabled:))[^}]*\})\)\{return[\s\S]*?` + "`disabled`" + String.raw`\}`,
       ),
       (_match, fn, params) => `function ${fn}(${params}){return\`available\`}`,
       "computer-use availability hook",
@@ -970,7 +970,7 @@ async function verifyExtractedPatch(root, summary) {
     {
       label: "verified computer-use availability hook",
       files: availabilityHookFiles.length > 0 ? availabilityHookFiles : assetFiles,
-      matcher: /\{enabled:[^}]*?isComputerUseFeatureEnabled:[^}]*?windowType:[A-Za-z_$][\w$]*\}\)\{return`available`\}/,
+      matcher: /\{(?=[^}]*\benabled:)(?=[^}]*\bwindowType:[A-Za-z_$][\w$]*)(?:(?=[^}]*\bisComputerUseFeatureEnabled:)|(?=[^}]*\bisComputerUseGateEnabled:))[^}]*\}\)\{return`available`\}/,
     },
     {
       label: "verified in-app browser availability hook",
